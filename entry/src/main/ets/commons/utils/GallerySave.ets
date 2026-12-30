@@ -31,7 +31,7 @@ export interface GallerySaveResult {
  *      （形如 file://com.bundleName/data/storage/.../x.png）。
  *      直接把沙盒路径 / 手动拼 `file://${path}` 给系统，系统预览组件读不到，
  *      弹窗预览空白、保存无效。
- *   2. **写入目标要用 readSync + writeSync 逐块拷贝**，
+ *   2. **写入目标要用 read + write 逐块拷贝**，
  *      不能用 copyFile —— 沙箱 → 媒体库属跨域场景，copyFile 对它无效。
  */
 export class GallerySave {
@@ -44,11 +44,9 @@ export class GallerySave {
    */
   static async save(context: common.UIAbilityContext, sandboxPath: string,
     title: string, ext: string): Promise<GallerySaveResult> {
-    let srcFile: fileIo.File | null = null;
-    let desFile: fileIo.File | null = null;
     try {
       // 源文件必须已存在于沙盒
-      if (!fileIo.accessSync(sandboxPath)) {
+      if (!(await fileIo.access(sandboxPath))) {
         return { ok: false, message: '图片文件不存在' };
       }
       const helper = photoAccessHelper.getPhotoAccessHelper(context);
@@ -70,56 +68,63 @@ export class GallerySave {
       if (desUris === undefined || desUris.length === 0) {
         return { ok: false, message: '已取消保存' };
       }
-      // 目标 uri 用 READ_WRITE | CREATE 打开（媒体库目标可能尚不存在）
-      desFile = await fileIo.open(desUris[0],
-        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
-      srcFile = await fileIo.open(sandboxPath, fileIo.OpenMode.READ_ONLY);
-      // 关键：读出字节再写入（不能用 copyFile，跨域到媒体库无效）
-      // 一次性读入：分享图 PNG 只有几百 KB，内存完全够用
-      const size = fileIo.statSync(sandboxPath).size;
-      if (size <= 0) {
-        return { ok: false, message: '图片内容为空，保存失败' };
-      }
-      const buf = new ArrayBuffer(size);
-      // 分块「读一块、写一块」。
-      // fs.readSync 的 offset 表示【文件内的读取位置】，读到的数据从缓冲区起始处写入，
-      // 所以必须边读边写 —— 读完再一次性写会只拿到最后一块（数据错位）。
-      let offset = 0;
-      let written = 0;
-      while (offset < size) {
-        const readLen = fileIo.readSync(srcFile.fd, buf, {
-          offset: offset,
-          length: size - offset
-        });
-        if (readLen <= 0) {
-          break;
-        }
-        // 每次只写本次读到的这一段
-        const chunk = fileIo.writeSync(desFile.fd, buf.slice(0, readLen));
-        if (chunk <= 0) {
-          break;
-        }
-        written += chunk;
-        offset += readLen;
-      }
-      hilog.info(DOMAIN, TAG, 'saved to gallery, bytes=%{public}d uri=%{public}s',
-        written, desUris[0]);
-      if (written <= 0) {
-        return { ok: false, message: '图片内容为空，保存失败' };
-      }
-      return { ok: true, message: '已保存到相册' };
+      return await GallerySave.copyToGallery(sandboxPath, desUris[0]);
     } catch (err) {
       // 记录错误码，便于真机定位（hilog 抓取：hdc shell hilog -x | grep GallerySave）
       const bizErr = err as BusinessError;
       hilog.error(DOMAIN, TAG, 'save failed: code=%{public}d msg=%{public}s',
         bizErr.code, bizErr.message);
       return { ok: false, message: '保存失败，请稍后再试' };
-    } finally {
-      if (srcFile !== null) {
-        fileIo.closeSync(srcFile);
+    }
+  }
+
+  private static async copyToGallery(sandboxPath: string, desUri: string): Promise<GallerySaveResult> {
+    let srcFile: fileIo.File | null = null;
+    let desFile: fileIo.File | null = null;
+    try {
+      // 目标 uri 用 READ_WRITE | CREATE 打开（媒体库目标可能尚不存在）
+      desFile = await fileIo.open(desUri,
+        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
+      srcFile = await fileIo.open(sandboxPath, fileIo.OpenMode.READ_ONLY);
+      // 关键：读出字节再写入（不能用 copyFile，跨域到媒体库无效）
+      const size: number = (await fileIo.stat(srcFile.fd)).size;
+      if (size <= 0) {
+        return { ok: false, message: '图片内容为空，保存失败' };
       }
-      if (desFile !== null) {
-        fileIo.closeSync(desFile);
+      // 原图可能很大，复用缓冲区，写完当前块再读取下一块。
+      const buf: ArrayBuffer = new ArrayBuffer(Math.min(size, 256 * 1024));
+      let written: number = 0;
+      while (written < size) {
+        const readLen: number = await fileIo.read(srcFile.fd, buf, {
+          offset: written,
+          length: Math.min(buf.byteLength, size - written)
+        });
+        if (readLen <= 0) {
+          return { ok: false, message: '保存失败，请稍后再试' };
+        }
+        let start: number = 0;
+        while (start < readLen) {
+          const chunk: ArrayBuffer = start === 0 && readLen === buf.byteLength ? buf : buf.slice(start, readLen);
+          const count: number = await fileIo.write(desFile.fd, chunk);
+          if (count <= 0) {
+            return { ok: false, message: '保存失败，请稍后再试' };
+          }
+          start += count;
+        }
+        written += readLen;
+      }
+      hilog.info(DOMAIN, TAG, 'saved to gallery, bytes=%{public}d uri=%{public}s',
+        written, desUri);
+      return { ok: true, message: '已保存到相册' };
+    } finally {
+      try {
+        if (srcFile !== null) {
+          await fileIo.close(srcFile);
+        }
+      } finally {
+        if (desFile !== null) {
+          await fileIo.close(desFile);
+        }
       }
     }
   }
