@@ -133,28 +133,36 @@ export class ShareCard {
 
       // 5) 导出 PixelMap → PNG → 沙盒文件
       const out = ctx.getPixelMap(0, 0, ShareCard.WIDTH, ShareCard.HEIGHT);
-      const packer = image.createImagePacker();
-      // PackingOption：format 必须是 MIME 标准（image/png），quality 默认 0 需 ≥80
-      const packOpts: image.PackingOption = { format: 'image/png', quality: 100 };
-      const data = await packer.packToData(out, packOpts);
+      let data: ArrayBuffer;
+      try {
+        const packer: image.ImagePacker = image.createImagePacker();
+        try {
+          const packOpts: image.PackingOption = { format: 'image/png', quality: 100 };
+          data = await packer.packToData(out, packOpts);
+        } finally {
+          await packer.release();
+        }
+      } finally {
+        await out.release();
+      }
       const dir = `${context.filesDir}/shares`;
-      if (!fileIo.accessSync(dir)) {
-        fileIo.mkdirSync(dir, true);
+      if (!(await fileIo.access(dir))) {
+        await fileIo.mkdir(dir, true);
       }
       const fileName = `share_${Date.now()}.png`;
       const filePath = `${dir}/${fileName}`;
-      const file = fileIo.openSync(filePath,
+      const file: fileIo.File = await fileIo.open(filePath,
         fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      // packToData 返回的就是 ArrayBuffer，直接写入（不能再取 .buffer，那是 TypedArray 的属性）
-      fileIo.writeSync(file.fd, data);
-      fileIo.closeSync(file);
-      await packer.release();
-      await out.release();
+      try {
+        await fileIo.write(file.fd, data);
+      } finally {
+        await fileIo.close(file);
+      }
 
-      // 校验文件确实落盘且非空：否则后续保存相册会失败但看不出原因
-      const written = fileIo.statSync(filePath).size;
-      if (written <= 0) {
-        hilog.error(DOMAIN, TAG, 'share png is empty: %{public}s', filePath);
+      // 确认 PNG 已完整写入，再交给相册。
+      const written: number = (await fileIo.stat(filePath)).size;
+      if (written <= 0 || written !== data.byteLength) {
+        hilog.error(DOMAIN, TAG, 'share png is incomplete: %{public}s', filePath);
         return null;
       }
 
